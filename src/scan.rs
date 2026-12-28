@@ -137,7 +137,7 @@ pub fn run(m: Mode, drive: &Path, value: u64, g: &Progress) -> Result<Vec<Item>,
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(move |_, _, _, entries| {
-                if m == Mode::Duplicates
+                if m.personal()
                     && entries
                         .iter()
                         .flatten()
@@ -155,10 +155,10 @@ pub fn run(m: Mode, drive: &Path, value: u64, g: &Progress) -> Result<Vec<Item>,
                     // need checking here, before the walker queues their children.
                     if !e.file_type().is_dir() {
                         return e.file_type().is_file()
-                            && (m != Mode::Duplicates || duplicate_type(Path::new(e.file_name())));
+                            && (!m.personal() || personal_type(Path::new(e.file_name())));
                     }
                     let path = e.path();
-                    if m == Mode::Duplicates && managed_dir(&path) {
+                    if m.personal() && managed_dir(&path) {
                         return false;
                     }
                     let Ok(md) = fs::symlink_metadata(&path) else {
@@ -469,6 +469,35 @@ mod tests {
             panic!("{err}");
         }
         assert!(open_candidate(&item).is_none());
+    }
+    #[test]
+    fn all_find_tabs_prune_managed_trees() {
+        let d = tempfile::Builder::new()
+            .prefix("runner-fixture-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        for folder in ["games", "App", "creative projects", "project", "vacation"] {
+            let dir = d.path().join(folder);
+            fs::create_dir(&dir).unwrap();
+            if folder == "project" {
+                fs::write(dir.join("Cargo.toml"), "").unwrap();
+            }
+            for f in ["shot.mov", "Screenshot.png"] {
+                fs::write(dir.join(f), "abc").unwrap()
+            }
+        }
+        for (mode, count) in [
+            (Mode::Large, 2),
+            (Mode::Videos, 1),
+            (Mode::Screenshots, 1),
+            (Mode::Duplicates, 2),
+        ] {
+            let files = run(mode, d.path(), 0, &Progress::default()).unwrap();
+            assert_eq!(files.len(), count);
+            assert!(files
+                .iter()
+                .all(|i| i.path.starts_with(d.path().join("vacation"))));
+        }
     }
     #[test]
     fn fixture_scan() {

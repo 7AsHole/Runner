@@ -16,6 +16,7 @@ use std::{
 };
 type Disk = (PathBuf, u64, u64);
 enum ResultView {
+    Cleaned(clean::Cleanup),
     Recovery(Vec<trash::TrashItem>),
     Drives(Vec<Disk>),
     Files(Vec<Item>),
@@ -214,7 +215,30 @@ fn select(files: &mut [Item], anchor: &mut Option<usize>, pick: Pick) -> (usize,
     }
     (count, bytes)
 }
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct FindKey {
+    mode: Mode,
+    disk: usize,
+    filter: u64,
+}
+fn prune(files: &mut Vec<Item>, removed: &HashSet<PathBuf>) {
+    if removed.is_empty() {
+        return;
+    }
+    files.retain(|i| !removed.contains(&i.path));
+    if files.first().is_some_and(|i| i.group != 0) {
+        let mut singles = HashSet::new();
+        for group in files.chunk_by(|a, b| a.group == b.group) {
+            if group.len() == 1 {
+                singles.insert(group[0].group);
+            }
+        }
+        files.retain(|i| !singles.contains(&i.group));
+    }
+}
 pub struct Runner {
+    cache: HashMap<FindKey, Vec<Item>>,
+    active: Option<FindKey>,
     recovery: Vec<trash::TrashItem>,
     mode: Mode,
     disks: Vec<Disk>,
@@ -266,9 +290,20 @@ impl Runner {
             .text_styles
             .insert(e::TextStyle::Body, e::FontId::proportional(15.));
         cc.egui_ctx.set_style(style);
-        let mut s = Self {
+        let mut s = Self::empty(
+            cc.storage
+                .and_then(|v| eframe::get_value(v, "keep"))
+                .unwrap_or_default(),
+        );
+        s.start("Finding drives", |_| Ok(ResultView::Drives(scan::drives())));
+        s
+    }
+    fn empty(keep: Vec<String>) -> Self {
+        Self {
             recovery: vec![],
             mode: Temp,
+            cache: HashMap::new(),
+            active: None,
             disks: vec![],
             disk: 0,
             days: 30,
@@ -280,10 +315,7 @@ impl Runner {
             chosen: Default::default(),
             app_anchor: None,
             anchor: None,
-            keep: cc
-                .storage
-                .and_then(|v| eframe::get_value(v, "keep"))
-                .unwrap_or_default(),
+            keep,
             filter: String::new(),
             progress: Default::default(),
             rx: None,
@@ -295,11 +327,51 @@ impl Runner {
             selected: 0,
             bytes: 0,
             eligible: 0,
-        };
-        s.start("Finding drives", |_| Ok(ResultView::Drives(scan::drives())));
-        s
+        }
+    }
+    fn key(&self) -> FindKey {
+        FindKey {
+            mode: self.mode,
+            disk: self.disk,
+            filter: match self.mode {
+                Large => self.min,
+                Duplicates => self.duplicate_min,
+                _ => self.days,
+            },
+        }
+    }
+    fn remember(&mut self) {
+        if let Some(key) = self.active.take() {
+            for i in &mut self.files {
+                i.selected = false;
+            }
+            self.cache.insert(key, std::mem::take(&mut self.files));
+        }
+    }
+    fn recall(&mut self) {
+        let key = self.key();
+        if let Some(files) = self.cache.remove(&key) {
+            self.active = Some(key);
+            self.files = files;
+            self.eligible = self.files.len();
+            if key.mode == Duplicates {
+                self.eligible -= self.files.chunk_by(|a, b| a.group == b.group).count();
+            }
+            let bytes = self.files.iter().map(|i| i.size).sum();
+            let suffix = if self.status.is_empty() {
+                String::new()
+            } else {
+                format!("   /   {}", self.status)
+            };
+            self.status = format!(
+                "Saved scan   /   {} files   /   {}{suffix}",
+                self.files.len(),
+                size(bytes)
+            );
+        }
     }
     fn clear(&mut self) {
+        self.remember();
         self.recovery.clear();
         self.files.clear();
         self.apps.clear();
@@ -359,6 +431,12 @@ impl Runner {
                 if self.progress.stopped() {
                     "Scan cancelled".into()
                 } else {
+                    if self.mode.personal() {
+                        let key = self.key();
+                        self.cache
+                            .retain(|k, _| k.mode != key.mode || k.disk != key.disk);
+                        self.active = Some(key);
+                    }
                     self.files = v;
                     let total = self.files.iter().map(|i| i.size).sum();
                     self.eligible = self.files.len();
@@ -389,6 +467,13 @@ impl Runner {
                     "{total} processes   /   {} apps   /   Memory, highest first",
                     self.apps.len()
                 )
+            }
+            Ok(ResultView::Cleaned(report)) => {
+                for files in self.cache.values_mut() {
+                    prune(files, &report.removed)
+                }
+                self.errors = report.errors;
+                report.message
             }
             Ok(ResultView::Report(s, v)) => {
                 self.errors = v;
@@ -441,16 +526,24 @@ impl Runner {
             .get(self.disk)
             .map(|d| d.0.clone())
             .unwrap_or_default();
-        let files = std::mem::take(&mut self.files)
-            .into_iter()
-            .filter(|i| i.selected)
-            .collect();
+        let files = if m.personal() {
+            self.files
+                .iter()
+                .filter(|i| i.selected || m == Duplicates)
+                .cloned()
+                .collect()
+        } else {
+            std::mem::take(&mut self.files)
+                .into_iter()
+                .filter(|i| i.selected)
+                .collect()
+        };
         self.clear();
         self.start("Cleaning", move |g| {
             if m == Recover {
                 return clean::purge_matches(files, g).map(|(s, v)| ResultView::Report(s, v));
             }
-            clean::run(m, &drive, files, g).map(|(s, v)| ResultView::Report(s, v))
+            clean::run(m, &drive, files, g).map(ResultView::Cleaned)
         });
     }
     fn dialog(&mut self, ctx: &e::Context) {
@@ -672,8 +765,8 @@ Confirm::Clean => format!(
  Recover=>unreachable!(),
  Temp|Windows=>"Only .tmp, .temp, .etl and .dmp files at least 24 hours old. Cleaning is permanent.",
  Bin=>"Only individual files are shown. Folders are skipped. Deletion is permanent.",
- Videos|Screenshots=>"Sorted by size using last modified dates. Open a file to check it before recycling.",
- Large=>"Review files above the size limit. Personal files always start unchecked.",
+ Videos|Screenshots=>"Sorted by size. Recognized app, game and project folders are excluded. Open files to review them.",
+ Large=>"Media, documents and archives only. Recognized app, game and project folders are excluded.",
  Duplicates=>"Media, documents and archives only. Skips developer tools and recognized project folders. One copy stays unchecked.",
  Apps=>"Ctrl+click toggles an app or PID. Shift+click selects a range. Protected and kept processes are skipped."});
         ui.add_space(6.);
@@ -683,6 +776,8 @@ Confirm::Clean => format!(
                     self.mode == Apps || !self.disks.is_empty(),
                     primary(if self.mode == Apps {
                         "Refresh"
+                    } else if self.active.is_some() || self.cache.contains_key(&self.key()) {
+                        "Rescan"
                     } else {
                         "Start scan"
                     }),
@@ -1217,6 +1312,9 @@ impl eframe::App for Runner {
                     });
                     return;
                 }
+                if self.mode.personal() && self.active.is_none() {
+                    self.recall();
+                }
                 ui.add_enabled_ui(!self.exit_prompt && self.ask.is_none(), |ui| {
                     if self.status.is_empty() {
                         if let Some((p, free, total)) = self.disks.get(self.disk) {
@@ -1245,7 +1343,33 @@ impl eframe::App for Runner {
                         ui.colored_label(ACCENT, &self.status);
                     }
                     ui.add_space(8.);
-                    if self.mode == Recover && !self.recovery.is_empty() {
+                    if self.active.is_some() {
+                        if !self.errors.is_empty() {
+                            ui.collapsing(
+                                format!("{} skipped — show details", self.errors.len()),
+                                |ui| {
+                                    e::ScrollArea::vertical()
+                                        .id_salt("find_errors")
+                                        .max_height(105.)
+                                        .show_rows(ui, 22., self.errors.len(), |ui, r| {
+                                            for n in r {
+                                                let line = &self.errors[n];
+                                                ui.add(
+                                                    e::Label::new(line.replace('\n', "   /   "))
+                                                        .truncate(),
+                                                )
+                                                .on_hover_text(line);
+                                            }
+                                        });
+                                },
+                            );
+                        }
+                        if self.files.is_empty() {
+                            ui.weak("No matches left. Rescan to check for new files.");
+                        } else {
+                            self.results(ui)
+                        }
+                    } else if self.mode == Recover && !self.recovery.is_empty() {
                         ui.weak("Original locations");
                         e::ScrollArea::vertical().id_salt("restore_list").show_rows(
                             ui,
@@ -1337,6 +1461,55 @@ mod tests {
             ctrl,
             checkbox: false,
         }
+    }
+    #[test]
+    fn remember_find_results() {
+        let mut app = Runner::empty(vec![]);
+        app.mode = Videos;
+        app.files = vec![Item {
+            selected: true,
+            ..file(0)
+        }];
+        app.active = Some(app.key());
+        app.clear();
+        app.mode = Large;
+        app.recall();
+        assert!(app.files.is_empty());
+        app.mode = Videos;
+        app.disk = 1;
+        app.recall();
+        assert!(app.files.is_empty());
+        app.disk = 0;
+        app.days = 5;
+        app.recall();
+        assert!(app.files.is_empty());
+        app.days = 30;
+        app.recall();
+        assert_eq!(app.files.len(), 1);
+        assert!(!app.files[0].selected);
+        assert_eq!(app.eligible, 1);
+        assert!(app.rx.is_none());
+    }
+    #[test]
+    fn prune_successes_only() {
+        let row = |n: &str, g| Item {
+            path: n.into(),
+            ..file(g)
+        };
+        let mut videos = vec![row("gone", 0), row("locked", 0)];
+        let mut dup = vec![
+            row("gone", 1),
+            row("alone", 1),
+            row("locked", 2),
+            row("keep", 2),
+        ];
+        let deleted = HashSet::from([PathBuf::from("gone")]);
+        prune(&mut videos, &deleted);
+        prune(&mut dup, &deleted);
+        assert_eq!(videos.len(), 1);
+        assert!(videos[0].path.ends_with("locked"));
+        assert_eq!(dup.len(), 2);
+        assert!(dup.iter().all(|i| i.group == 2));
     }
     #[test]
     fn ranges_and_toggles() {

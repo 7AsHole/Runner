@@ -1,5 +1,5 @@
 use std::path::Path;
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Mode {
     Temp,
     Windows,
@@ -54,7 +54,7 @@ pub fn protected(p: &Path) -> bool {
         )
     })
 }
-// Tool-managed trees contain intentionally identical files at different paths.
+// Shared by every Find scan and checked again before recycling.
 pub fn managed_dir(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         let n = name
@@ -64,7 +64,30 @@ pub fn managed_dir(path: &Path) -> bool {
         n.starts_with('.')
             || matches!(
                 n.as_str(),
-                "node_modules"
+                "app"
+                    | "apps"
+                    | "applications"
+                    | "programs"
+                    | "games"
+                    | "riot games"
+                    | "riot client"
+                    | "valorant"
+                    | "shootergame"
+                    | "paks"
+                    | "epic games"
+                    | "xboxgames"
+                    | "gog games"
+                    | "steam library"
+                    | "steamlibrary"
+                    | "ubisoft"
+                    | "battle.net"
+                    | "ea games"
+                    | "audacity"
+                    | "creative projects"
+                    | "conformed files"
+                    | "obs"
+                    | "obs-studio"
+                    | "node_modules"
                     | "venv"
                     | "site-packages"
                     | "__pycache__"
@@ -117,7 +140,10 @@ pub fn project_marker(name: &std::ffi::OsStr) -> bool {
             | "cmakelists.txt"
     )
 }
-pub fn duplicate_type(p: &Path) -> bool {
+pub fn find_allowed(p: &Path) -> bool {
+    !protected(p) && !p.ancestors().skip(1).any(managed_dir) && personal_type(p)
+}
+pub fn personal_type(p: &Path) -> bool {
     !p.file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with('.'))
         && matches!(
@@ -185,6 +211,9 @@ pub fn ext(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 pub fn matches_file(m: Mode, p: &Path, size: u64, age: u64, value: u64) -> bool {
+    if m.personal() && !find_allowed(p) {
+        return false;
+    }
     let e = ext(p);
     if matches!(
         e.as_str(),
@@ -228,13 +257,47 @@ pub fn matches_file(m: Mode, p: &Path, size: u64, age: u64, value: u64) -> bool 
                     }))
         }
         Large => size >= value * 1048576,
-        Duplicates => size > 0 && size >= value.saturating_mul(1048576) && duplicate_type(p),
+        Duplicates => size > 0 && size >= value.saturating_mul(1048576),
         _ => false,
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prior_cleanup_paths() {
+        for path in [
+            r"D:\Games\Riot Games\VALORANT\live\ShooterGame\Content\Paks\pakchunk0-WindowsClient.ucas",
+            r"D:\Games\Riot Games\VALORANT\live\ShooterGame\Content\Movies\Menu\intro.mp4",
+            r"D:\app\Adobe\Premiere Pro 2020\help.webm",
+            r"D:\app\Audacity\help\manual\screenshot_tool.png",
+            r"D:\Creative Projects\export\example.mov",
+            r"D:\Recordings\Conformed Files\sample.wav",
+            r"D:\Recordings\obs\example.mp4",
+            r"C:\Users\me\.cargo\bin\cargo.exe",
+            r"D:\other\unknown.pak",
+            r"D:\other\game.ucas",
+            r"D:\other\program.dll",
+            r"D:\other\session.prproj",
+            r"D:\other\vm.vdi",
+            r"D:\aPpS\Other\Screenshot.png",
+            r"D:\Games\other\movie.mp4",
+        ] {
+            for m in [Large, Videos, Screenshots, Duplicates] {
+                assert!(
+                    !matches_file(m, Path::new(path), 6 << 30, 999999, 0),
+                    "{m:?} {path}"
+                );
+            }
+        }
+        assert!(matches_file(
+            Large,
+            Path::new(r"D:\Downloads\footage.mov"),
+            6 << 30,
+            0,
+            500
+        ));
+    }
     #[test]
     fn boundaries() {
         assert!(protected(Path::new(r"D:\PROGRAM FILES (x86)\test")));

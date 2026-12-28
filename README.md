@@ -41,10 +41,16 @@ Choose a drive, choose a scan, then select **Start scan**. Review names, paths a
 
 Personal files start unchecked. Runner skips failed recycling operations, including when the drive has no usable Recycle Bin. Moving a file to the bin does not immediately free space. Displayed totals are logical file sizes.
 
+### Saved Find results
+
+Videos, Screenshots, Large files and Duplicates remember the latest successful scan for each drive and category until Runner closes. Return with the same filter to reuse it. Selections reset when you leave. A completed cleanup removes recycled paths from every saved list and hides duplicate groups with only one file left. Skipped files stay available for review.
+
+Use **Rescan** after changing filters or adding, restoring, editing or moving files outside Find. Runner checks files again before recycling them.
+
 ### Scan and cleanup safeguards
 
 - Personal scans skip Windows, Windows.old, Program Files, Program Files (x86), WindowsApps, ProgramData, AppData, Recovery, System Volume Information and the Recycle Bin. Scans skip folder links and shortcuts.
-- Screenshot detection uses English screenshot filenames or a folder named `Screenshots`. Duplicate detection checks only nonempty files with matching sizes. It skips hard-linked files, dotfiles and dot folders, executables, source code, app settings and unsupported file types. Managed directories such as Flutter, Laragon, Drivers, Adobe, GNS3, VirtualBox VMs, Steam and node_modules are excluded. Project markers such as .git, Cargo.toml and package.json exclude the directory and its descendants. These are duplicate-scan rules. Always check the paths before recycling.
+- Screenshot detection uses English screenshot filenames or a folder named `Screenshots`. Duplicate detection checks only nonempty files with matching sizes. It skips hard-linked files, dotfiles and dot folders, executables, source code, app settings and unsupported file types. Managed directories such as Flutter, Laragon, Drivers, Adobe, GNS3, VirtualBox VMs, Steam and node_modules are excluded. Project markers such as .git, Cargo.toml and package.json exclude the directory and its descendants. All four Find tabs use the same folder and file-type safeguards. They skip recognized app and game paths including App, Games, Riot Games, VALORANT and Audacity, plus Creative Projects, Conformed Files and OBS. Large files only includes common media, documents and archives. Runner rechecks these rules before recycling cached results. Unrecognized folders may still contain important assets, so review paths before recycling.
 - For files of at least 1 MiB, Runner samples 8 KiB at the beginning, middle and end to rule out mismatches. It verifies every reported match with full BLAKE3 hashes. Hashing uses two workers. The counter shows bytes read by Runner, which can differ from physical disk traffic.
 - Set the duplicate minimum to 0 MiB for all eligible sizes, or increase it to skip small files. Check the paths before recycling. Different projects can require identical files in separate locations.
 - Runner rechecks file metadata and exclusive access before cleaning regular files. It reports skipped items and continues. Avoid moving or editing files during cleanup.

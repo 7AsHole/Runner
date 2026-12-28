@@ -94,23 +94,41 @@ fn one(m: Mode, root: &Path, i: &Item, bin: &[trash::TrashItem]) -> Result<(), S
         }
         return remove_temp(i);
     }
-    if !m.personal()
-        || protected(&i.path)
-        || (m == Mode::Duplicates
-            && (!duplicate_type(&i.path) || i.path.ancestors().skip(1).any(managed_dir)))
-    {
-        return Err("Protected".into());
+    if !m.personal() || !find_allowed(&i.path) {
+        return Err("Protected app, project or unsupported file type".into());
     }
     drop(check(i, false)?);
     // Pinned trash version uses ITransferSource::RecycleItem without permanent fallback.
     trash::delete(&i.path).map_err(recycle_reason)
 }
-pub fn run(
-    m: Mode,
-    drive: &Path,
-    files: Vec<Item>,
-    g: &Progress,
-) -> Result<(String, Vec<String>), String> {
+// A folder can become a project after Find caches its results. Recheck
+// markers once per directory per cleanup, including parent folders.
+fn safe_tree(
+    path: &Path,
+    root: &Path,
+    seen: &mut std::collections::HashMap<std::path::PathBuf, bool>,
+) -> bool {
+    if !path.starts_with(root) || !find_allowed(path) || !plain(path) {
+        return false;
+    }
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .all(|dir| {
+            *seen.entry(dir.to_owned()).or_insert_with(|| {
+                fs::read_dir(dir).is_ok_and(|mut entries| {
+                    entries.all(|entry| entry.is_ok_and(|e| !project_marker(&e.file_name())))
+                })
+            })
+        })
+}
+pub struct Cleanup {
+    pub message: String,
+    pub errors: Vec<String>,
+    pub removed: std::collections::HashSet<std::path::PathBuf>,
+}
+pub fn run(m: Mode, drive: &Path, files: Vec<Item>, g: &Progress) -> Result<Cleanup, String> {
+    let mut removed = std::collections::HashSet::new();
     let dir = root(m, drive)?;
     let bin = if m == Mode::Bin {
         trash::os_limited::list().map_err(|e| e.to_string())?
@@ -120,21 +138,45 @@ pub fn run(
     let mut errors = vec![];
     let mut bytes = 0u64;
     let mut done = 0;
-    for i in files {
+    // A cached duplicate group may have lost its retained copy since the scan.
+    let mut keepers = std::collections::HashMap::new();
+    if m == Mode::Duplicates {
+        for i in files.iter().filter(|i| !i.selected) {
+            keepers.entry(i.group).or_insert(i);
+        }
+    }
+    let mut checked_dirs = std::collections::HashMap::new();
+    for i in files.iter().filter(|i| i.selected) {
         if g.stopped() {
             break;
         }
-        match one(m, &dir, &i, &bin) {
+        let result = if m.personal() && !safe_tree(&i.path, &dir, &mut checked_dirs) {
+            Err("Protected project or inaccessible folder".into())
+        } else if m == Mode::Duplicates {
+            keepers
+                .get(&i.group)
+                .and_then(|keep| check(keep, false).ok())
+                .ok_or_else(|| {
+                    "Retained copy unavailable or changed. Rescan before recycling.".to_owned()
+                })
+                .and_then(|_guard| one(m, &dir, i, &bin))
+        } else {
+            one(m, &dir, i, &bin)
+        };
+        match result {
             Ok(()) => {
                 bytes += i.size;
-                done += 1
+                done += 1;
+                if m.personal() {
+                    removed.insert(i.path.clone());
+                }
             }
             Err(e) => errors.push(format!("{e}\n{}", i.path.display())),
         }
         g.count.fetch_add(1, Relaxed);
     }
-    Ok((
-        format!(
+    Ok(Cleanup {
+        message: format!(
             "{} {done} files ({})   ·   {} skipped{}",
             if m.personal() { "Recycled" } else { "Deleted" },
             crate::size(bytes),
@@ -142,7 +184,8 @@ pub fn run(
             if g.stopped() { "   ·   Cancelled" } else { "" }
         ),
         errors,
-    ))
+        removed,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -163,6 +206,18 @@ mod tests {
             reason(windows::Win32::UI::Shell::COPYENGINE_E_RECYCLE_BIN_NOT_FOUND.0)
                 .contains("Bin unavailable")
         );
+    }
+    #[test]
+    fn new_project_after_scan() {
+        let dir = tempfile::Builder::new()
+            .prefix("runner-fixture-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let path = dir.path().join("movie.mp4");
+        fs::write(&path, "abc").unwrap();
+        assert!(safe_tree(&path, dir.path(), &mut Default::default()));
+        fs::write(dir.path().join("package.json"), "{}").unwrap();
+        assert!(!safe_tree(&path, dir.path(), &mut Default::default()));
     }
     #[test]
     fn dummy_cleanup() {
