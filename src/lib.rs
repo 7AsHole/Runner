@@ -1,6 +1,7 @@
 mod apps;
 mod clean;
 mod guide;
+mod recover;
 pub mod rules;
 pub mod scan;
 pub mod ui;

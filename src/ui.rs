@@ -16,6 +16,7 @@ use std::{
 };
 type Disk = (PathBuf, u64, u64);
 enum ResultView {
+    Recovery(Vec<trash::TrashItem>),
     Drives(Vec<Disk>),
     Files(Vec<Item>),
     Processes(Vec<Group>),
@@ -23,6 +24,7 @@ enum ResultView {
     Force(apps::App),
 }
 enum Confirm {
+    Restore,
     Batch(Vec<apps::App>),
     Clean,
     Close(apps::App, bool),
@@ -213,11 +215,13 @@ fn select(files: &mut [Item], anchor: &mut Option<usize>, pick: Pick) -> (usize,
     (count, bytes)
 }
 pub struct Runner {
+    recovery: Vec<trash::TrashItem>,
     mode: Mode,
     disks: Vec<Disk>,
     disk: usize,
     days: u64,
     min: u64,
+    duplicate_min: u64,
     files: Vec<Item>,
     apps: Vec<Group>,
     expanded: HashSet<String>,
@@ -263,11 +267,13 @@ impl Runner {
             .insert(e::TextStyle::Body, e::FontId::proportional(15.));
         cc.egui_ctx.set_style(style);
         let mut s = Self {
+            recovery: vec![],
             mode: Temp,
             disks: vec![],
             disk: 0,
             days: 30,
             min: 500,
+            duplicate_min: 0,
             files: vec![],
             apps: vec![],
             expanded: Default::default(),
@@ -294,6 +300,7 @@ impl Runner {
         s
     }
     fn clear(&mut self) {
+        self.recovery.clear();
         self.files.clear();
         self.apps.clear();
         self.app_anchor = None;
@@ -340,6 +347,14 @@ impl Runner {
                     String::new()
                 }
             }
+            Ok(ResultView::Recovery(items)) => {
+                if self.progress.stopped() {
+                    "Preview cancelled".into()
+                } else {
+                    self.recovery = items;
+                    format!("{} items   /   All drives", self.recovery.len())
+                }
+            }
             Ok(ResultView::Files(v)) => {
                 if self.progress.stopped() {
                     "Scan cancelled".into()
@@ -355,8 +370,13 @@ impl Runner {
                         self.bytes = total
                     }
                     format!(
-                        "{} files   /   {}   /   {} skipped",
+                        "{} {}   /   {}   /   {} skipped",
                         self.files.len(),
+                        if self.mode == Recover {
+                            "identical copies"
+                        } else {
+                            "files"
+                        },
                         size(total),
                         self.progress.skipped.load(Relaxed)
                     )
@@ -383,6 +403,13 @@ impl Runner {
     fn scan(&mut self) {
         self.clear();
         let m = self.mode;
+        if m == Recover {
+            self.scanning = true;
+            self.start("Reading Recycle Bin", |g| {
+                crate::recover::preview(g).map(ResultView::Recovery)
+            });
+            return;
+        }
         if m == Apps {
             self.start("Sampling apps", |_| {
                 let mut groups = grouped(apps::list());
@@ -397,7 +424,11 @@ impl Runner {
             return;
         }
         let drive = self.disks[self.disk].0.clone();
-        let n = if m == Large { self.min } else { self.days };
+        let n = match m {
+            Large => self.min,
+            Duplicates => self.duplicate_min,
+            _ => self.days,
+        };
         self.scanning = true;
         self.start("Scanning", move |g| {
             scan::run(m, &drive, n, g).map(ResultView::Files)
@@ -405,20 +436,29 @@ impl Runner {
     }
     fn clean(&mut self) {
         let m = self.mode;
-        let drive = self.disks[self.disk].0.clone();
+        let drive = self
+            .disks
+            .get(self.disk)
+            .map(|d| d.0.clone())
+            .unwrap_or_default();
         let files = std::mem::take(&mut self.files)
             .into_iter()
             .filter(|i| i.selected)
             .collect();
         self.clear();
         self.start("Cleaning", move |g| {
+            if m == Recover {
+                return clean::purge_matches(files, g).map(|(s, v)| ResultView::Report(s, v));
+            }
             clean::run(m, &drive, files, g).map(|(s, v)| ResultView::Report(s, v))
         });
     }
     fn dialog(&mut self, ctx: &e::Context) {
         let Some(q) = self.ask.take() else { return };
         let text = match &q {
+            Confirm::Restore=>format!("Restore all {} listed items to their original locations? This includes earlier deletions from other apps. Existing files and folders will be skipped.",self.recovery.len()),
             Confirm::Batch(rows)=>format!("Request normal close for {} processes? Save your work first. Unresponsive apps will stay open.",rows.len()),
+Confirm::Clean if self.mode==Recover=>format!("Permanently delete {} selected Recycle Bin copies ({})? Runner will compare each pair again. Files at their original paths stay untouched.",self.selected,size(self.bytes)),
 Confirm::Clean => format!(
                 "{} {} files ({})?",
                 if self.mode == Bin {
@@ -455,6 +495,9 @@ Confirm::Clean => format!(
             .show(ctx, |ui| {
                 ui.set_width(390.);
                 ui.label(text);
+                if matches!(q,Confirm::Clean) && self.mode==Duplicates {
+                    ui.label("Identical files can serve different projects or apps. Check their locations before recycling.");
+                }
                 if let Confirm::Batch(rows) = &q {
                     e::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
                         for a in rows {
@@ -477,6 +520,14 @@ Confirm::Clean => format!(
         }
         match q {
             Confirm::Clean => self.clean(),
+            Confirm::Restore => {
+                let items = std::mem::take(&mut self.recovery);
+                self.clear();
+                self.start("Restoring", move |g| {
+                    let (s, errors) = crate::recover::run(items, g);
+                    Ok(ResultView::Report(s, errors))
+                })
+            }
             Confirm::Batch(rows) => {
                 let keep = self.keep.clone();
                 self.clear();
@@ -524,11 +575,11 @@ Confirm::Clean => format!(
     fn sidebar(&mut self, ui: &mut Ui) {
         ui.add_space(14.);
         ui.label(T::new("»  Runner").size(28.).strong().color(ACCENT));
-        ui.add_space(24.);
+        ui.add_space(14.);
         for (title, modes) in [
             ("CLEAN", vec![Temp, Windows, Bin]),
             ("FIND", vec![Videos, Screenshots, Large, Duplicates]),
-            ("MANAGE", vec![Apps]),
+            ("MANAGE", vec![Recover, Apps]),
         ] {
             ui.label(T::new(title).small().weak());
             for m in modes {
@@ -552,12 +603,12 @@ Confirm::Clean => format!(
                 {
                     self.clear();
                     self.mode = m;
-                    if m == Apps {
+                    if matches!(m, Apps | Recover) {
                         self.scan()
                     }
                 }
             }
-            ui.add_space(9.);
+            ui.add_space(5.);
         }
         ui.weak("v1.0   /   Local only");
     }
@@ -565,7 +616,7 @@ Confirm::Clean => format!(
         ui.horizontal(|ui| {
             ui.label(T::new(self.mode.title()).size(30.).strong().color(ACCENT));
             ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                if self.mode != Apps {
+                if !matches!(self.mode, Apps | Recover) {
                     let old = self.disk;
                     e::ComboBox::from_id_salt("drive")
                         .selected_text(
@@ -591,12 +642,39 @@ Confirm::Clean => format!(
             });
         });
         ui.add_space(4.);
+        if self.mode == Recover {
+            if !self.files.is_empty() {
+                ui.label("Only byte-identical Recycle Bin copies are shown. Select copies to permanently delete. Refresh to return to the full bin.");
+            } else {
+                ui.label("Restore all drives or compare recycled files with their original paths. Cleaning starts with a preview.");
+            }
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.recovery.is_empty(), primary("Restore all"))
+                    .clicked()
+                {
+                    self.ask = Some(Confirm::Restore)
+                }
+                if ui.add_enabled(!self.recovery.is_empty(),e::Button::new("Clean recovered files")).on_hover_text("Find identical copies at the original paths. Review matches before deleting.").clicked(){
+                    let items=std::mem::take(&mut self.recovery);
+                    self.clear();
+                    self.scanning=true;
+                    self.start("Comparing files", move |g|clean::find_matches(items,g).map(ResultView::Files));
+                }
+                if ui.button("Refresh").clicked() {
+                    self.scan()
+                }
+            });
+            return;
+        }
         ui.label(match self.mode{
+ Recover=>unreachable!(),
  Temp|Windows=>"Only .tmp, .temp, .etl and .dmp files at least 24 hours old. Cleaning is permanent.",
  Bin=>"Only individual files are shown. Folders are skipped. Deletion is permanent.",
  Videos|Screenshots=>"Sorted by size using last modified dates. Open a file to check it before recycling.",
  Large=>"Review files above the size limit. Personal files always start unchecked.",
- Duplicates=>"Matching sizes and BLAKE3 hashes share a group number. One copy always stays unchecked.",
+ Duplicates=>"Media, documents and archives only. Skips developer tools and recognized project folders. One copy stays unchecked.",
  Apps=>"Ctrl+click toggles an app or PID. Shift+click selects a range. Protected and kept processes are skipped."});
         ui.add_space(6.);
         ui.horizontal(|ui| {
@@ -626,6 +704,20 @@ Confirm::Clean => format!(
                     {
                         self.clear()
                     }
+                }
+                Duplicates => {
+                    ui.label("Minimum size");
+                    if ui
+                        .add(
+                            e::DragValue::new(&mut self.duplicate_min)
+                                .range(0..=10000000)
+                                .suffix(" MiB"),
+                        )
+                        .changed()
+                    {
+                        self.clear()
+                    }
+                    ui.weak("0 includes small files");
                 }
                 Large => {
                     ui.label("At least");
@@ -935,7 +1027,9 @@ Confirm::Clean => format!(
                 if ui
                     .add_enabled(
                         self.selected > 0,
-                        primary(if self.mode.personal() {
+                        primary(if self.mode == Recover {
+                            "Delete bin copies"
+                        } else if self.mode.personal() {
                             "Recycle selected"
                         } else {
                             "Delete permanently"
@@ -1000,7 +1094,7 @@ Confirm::Clean => format!(
                         }
                         ui.add_sized([90., 32.], e::Label::new(size(i.size)))
                             .on_hover_text(format!("{} bytes", i.size));
-                        if self.mode != Bin {
+                        if !matches!(self.mode, Bin | Recover) {
                             ui.weak(format!("{}d", i.days));
                         }
                         if matches!(self.mode, Videos | Screenshots) && ui.button("Open").clicked()
@@ -1083,12 +1177,36 @@ impl eframe::App for Runner {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(if self.progress.hashing.load(Relaxed) {
-                            "Hashing"
+                            if self.progress.sampling.load(Relaxed) {
+                                "Sampling"
+                            } else {
+                                "Verifying"
+                            }
                         } else {
                             &self.status
                         });
                         if self.mode != Apps {
-                            ui.label(format!("{} checked", self.progress.count.load(Relaxed)));
+                            let count = self.progress.count.load(Relaxed);
+                            if self.progress.hashing.load(Relaxed) {
+                                ui.label(format!(
+                                    "{count} / {} files   ·   {} read",
+                                    self.progress.total.load(Relaxed),
+                                    size(self.progress.bytes_read.load(Relaxed))
+                                ));
+                            } else {
+                                if self.mode == Recover {
+                                    if self.progress.total.load(Relaxed) == 0 {
+                                        ui.weak("Reading bin entries");
+                                    } else {
+                                        ui.label(format!(
+                                            "{count} / {} items",
+                                            self.progress.total.load(Relaxed)
+                                        ));
+                                    }
+                                } else {
+                                    ui.label(format!("{count} checked"));
+                                }
+                            }
                             if ui
                                 .add_enabled(!self.exit_prompt, e::Button::new("Cancel"))
                                 .clicked()
@@ -1127,14 +1245,54 @@ impl eframe::App for Runner {
                         ui.colored_label(ACCENT, &self.status);
                     }
                     ui.add_space(8.);
-                    if self.mode == Apps && self.errors.is_empty() {
+                    if self.mode == Recover && !self.recovery.is_empty() {
+                        ui.weak("Original locations");
+                        e::ScrollArea::vertical().id_salt("restore_list").show_rows(
+                            ui,
+                            24.,
+                            self.recovery.len(),
+                            |ui, r| {
+                                for index in r {
+                                    let path =
+                                        self.recovery[index].original_path().display().to_string();
+                                    ui.add_sized(
+                                        [ui.available_width(), 24.],
+                                        e::Label::new(&path).truncate(),
+                                    )
+                                    .on_hover_text(path);
+                                }
+                            },
+                        );
+                    } else if self.mode == Apps && self.errors.is_empty() {
                         self.processes(ui)
                     } else if !self.errors.is_empty() {
-                        e::ScrollArea::vertical().show(ui, |ui| {
-                            for s in &self.errors {
-                                ui.label(s);
-                            }
-                        });
+                        if self.mode == Apps {
+                            e::ScrollArea::vertical().show(ui, |ui| {
+                                for s in &self.errors {
+                                    ui.label(s);
+                                }
+                            });
+                        } else {
+                            ui.weak("Skipped items   /   Hover for the full path");
+                            e::ScrollArea::vertical().show_rows(
+                                ui,
+                                46.,
+                                self.errors.len(),
+                                |ui, r| {
+                                    for n in r {
+                                        let line = &self.errors[n];
+                                        let (reason, path) =
+                                            line.split_once('\n').unwrap_or((line, ""));
+                                        ui.add(e::Label::new(T::new(reason).strong()).truncate())
+                                            .on_hover_text(reason);
+                                        ui.add(
+                                            e::Label::new(T::new(path).small().weak()).truncate(),
+                                        )
+                                        .on_hover_text(path);
+                                    }
+                                },
+                            );
+                        }
                     } else {
                         self.results(ui)
                     }
@@ -1169,6 +1327,7 @@ mod tests {
             created: 0,
             days: 0,
             bin: None,
+            verified: None,
         }
     }
     fn click(n: usize, shift: bool, ctrl: bool) -> Pick {

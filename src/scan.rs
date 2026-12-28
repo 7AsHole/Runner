@@ -3,10 +3,10 @@ use rayon::prelude::*;
 use std::{
     collections::HashMap,
     fs,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     time::SystemTime,
 };
 #[derive(Default)]
@@ -15,6 +15,9 @@ pub struct Progress {
     pub count: AtomicUsize,
     pub skipped: AtomicUsize,
     pub hashing: AtomicBool,
+    pub sampling: AtomicBool,
+    pub total: AtomicUsize,
+    pub bytes_read: AtomicU64,
 }
 impl Progress {
     pub fn stopped(&self) -> bool {
@@ -34,6 +37,7 @@ pub struct Item {
     pub selected: bool,
     pub group: usize,
     pub bin: Option<trash::TrashItem>,
+    pub verified: Option<Box<blake3::Hash>>,
 }
 pub fn drives() -> Vec<(PathBuf, u64, u64)> {
     sysinfo::Disks::new_with_refreshed_list()
@@ -84,6 +88,7 @@ pub fn snapshot(path: PathBuf, meta: &fs::Metadata, selected: bool) -> Item {
             / 86400,
         selected,
         bin: None,
+        verified: None,
         group: 0,
     }
 }
@@ -114,6 +119,7 @@ pub fn run(m: Mode, drive: &Path, value: u64, g: &Progress) -> Result<Vec<Item>,
                     selected: false,
                     group: 0,
                     bin: Some(t),
+                    verified: None,
                 })
             } else {
                 g.skip()
@@ -131,17 +137,35 @@ pub fn run(m: Mode, drive: &Path, value: u64, g: &Progress) -> Result<Vec<Item>,
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(move |_, _, _, entries| {
+                if m == Mode::Duplicates
+                    && entries
+                        .iter()
+                        .flatten()
+                        .any(|e| project_marker(e.file_name()))
+                {
+                    entries.clear();
+                    return;
+                }
                 entries.retain(|r| {
                     let Ok(e) = r else {
                         err.fetch_add(1, Relaxed);
                         return false;
                     };
-                    let Ok(md) = fs::symlink_metadata(e.path()) else {
+                    // Files get their one metadata lookup below. Only directories
+                    // need checking here, before the walker queues their children.
+                    if !e.file_type().is_dir() {
+                        return e.file_type().is_file()
+                            && (m != Mode::Duplicates || duplicate_type(Path::new(e.file_name())));
+                    }
+                    let path = e.path();
+                    if m == Mode::Duplicates && managed_dir(&path) {
+                        return false;
+                    }
+                    let Ok(md) = fs::symlink_metadata(&path) else {
                         err.fetch_add(1, Relaxed);
                         return false;
                     };
-                    md.file_attributes() & 0x400 == 0
-                        && !(md.is_dir() && m.personal() && protected(&e.path()))
+                    md.file_attributes() & 0x400 == 0 && !(m.personal() && protected(&path))
                 })
             });
         for r in walk {
@@ -173,7 +197,7 @@ pub fn run(m: Mode, drive: &Path, value: u64, g: &Progress) -> Result<Vec<Item>,
         }
         g.skipped.fetch_add(skipped.load(Relaxed), Relaxed);
         if m == Mode::Duplicates {
-            out = duplicates(out, g)
+            out = duplicates(out, g)?
         }
     }
     out.sort_unstable_by(|a, b| {
@@ -184,65 +208,274 @@ pub fn run(m: Mode, drive: &Path, value: u64, g: &Progress) -> Result<Vec<Item>,
     });
     Ok(out)
 }
-fn digest(i: &Item, g: &Progress) -> Option<blake3::Hash> {
+
+const SAMPLE_THRESHOLD: u64 = 1024 * 1024;
+const BLOCK: usize = 8192;
+const BUFFER: usize = 256 * 1024;
+
+fn open_candidate(i: &Item) -> Option<fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
     if !plain(&i.path) {
         return None;
     }
-    let mut f = fs::OpenOptions::new()
+    let f = fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
-        .custom_flags(0x200000)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(&i.path)
         .ok()?;
-    let mut h = blake3::Hasher::new();
-    let mut buf = vec![0; 262144];
-    while !g.stopped() {
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 {
-            return Some(h.finalize());
-        }
-        h.update(&buf[..n]);
+    // The shared-read handle prevents writes while reading. Use the same handle
+    // for identity checks and skip hard links, which share one allocation.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info).ok()?;
     }
-    None
+    let time = |t: windows::Win32::Foundation::FILETIME| {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    };
+    if info.nNumberOfLinks != 1
+        || info.dwFileAttributes & (0x400 | 0x4 | 0x1000 | 0x400000 | 0x10) != 0
+        || time(info.ftCreationTime) != i.created
+        || time(info.ftLastWriteTime) != i.stamp
+        || (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow) != i.size
+    {
+        return None;
+    }
+    Some(f)
 }
-fn duplicates(items: Vec<Item>, g: &Progress) -> Vec<Item> {
-    g.hashing.store(true, Relaxed);
+
+fn digest(i: &Item, g: &Progress, buf: &mut [u8], sample: bool) -> Option<blake3::Hash> {
+    let mut file = open_candidate(i)?;
+    let mut hash = blake3::Hasher::new();
+    if sample {
+        // Samples are a rejection filter only. Full verification reopens and
+        // revalidates each candidate, then hashes the entire file from byte 0.
+        let block = &mut buf[..BLOCK];
+        for offset in [
+            0,
+            (i.size / 2 / BLOCK as u64) * BLOCK as u64,
+            i.size - BLOCK as u64,
+        ] {
+            if g.stopped() {
+                return None;
+            }
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            file.read_exact(block).ok()?;
+            g.bytes_read.fetch_add(BLOCK as u64, Relaxed);
+            hash.update(block);
+        }
+    } else {
+        let mut left = i.size;
+        while left > 0 {
+            if g.stopped() {
+                return None;
+            }
+            let len = left.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..len]).ok()?;
+            g.bytes_read.fetch_add(len as u64, Relaxed);
+            hash.update(&buf[..len]);
+            left -= len as u64;
+        }
+    }
+    Some(hash.finalize())
+}
+
+fn hash_pass(items: Vec<Item>, g: &Progress, sample: bool) -> Vec<Vec<Item>> {
     g.count.store(0, Relaxed);
+    g.total.store(items.len(), Relaxed);
+    g.sampling.store(sample, Relaxed);
+    let hashes: Vec<_> = items
+        .into_par_iter()
+        .map_init(
+            || vec![0; if sample { BLOCK } else { BUFFER }],
+            |buf, i| {
+                if g.stopped() {
+                    return None;
+                }
+                let digest = digest(&i, g, buf, sample);
+                g.count.fetch_add(1, Relaxed);
+                if digest.is_none() && !g.stopped() {
+                    g.skip()
+                }
+                digest.map(|h| ((i.size, h), i))
+            },
+        )
+        .flatten()
+        .collect();
+    let mut groups = HashMap::new();
+    for (key, i) in hashes {
+        groups.entry(key).or_insert_with(Vec::new).push(i)
+    }
+    groups.into_values().filter(|v| v.len() > 1).collect()
+}
+
+fn duplicates(items: Vec<Item>, g: &Progress) -> Result<Vec<Item>, String> {
     let mut counts = HashMap::new();
     for i in &items {
         *counts.entry(i.size).or_insert(0usize) += 1
     }
-    let hashes: Vec<_> = items
-        .into_par_iter()
-        .filter(|i| counts[&i.size] > 1 && !g.stopped())
-        .filter_map(|i| {
-            let h = digest(&i, g);
-            g.count.fetch_add(1, Relaxed);
-            if h.is_none() {
-                g.skip()
-            }
-            h.map(|k| (k, i))
-        })
-        .collect();
-    let mut groups = HashMap::new();
-    for (k, i) in hashes {
-        groups.entry(k).or_insert_with(Vec::new).push(i)
+    let (large, mut verify): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .filter(|i| counts[&i.size] > 1)
+        .partition(|i| i.size >= SAMPLE_THRESHOLD);
+    drop(counts);
+    if g.stopped() {
+        return Ok(vec![]);
     }
-    let mut out = vec![];
-    for (n, v) in groups.into_values().filter(|v| v.len() > 1).enumerate() {
-        for mut i in v {
-            i.group = n + 1;
-            out.push(i)
+    // Bound concurrent file reads independently of the CPU's logical core count.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .map_err(|e| e.to_string())?;
+    g.hashing.store(true, Relaxed);
+    pool.install(move || {
+        if !large.is_empty() {
+            verify.extend(hash_pass(large, g, true).into_iter().flatten());
         }
-    }
-    out
+        if g.stopped() {
+            return Ok(vec![]);
+        }
+        let groups = hash_pass(verify, g, false);
+        let mut out = vec![];
+        for (n, group) in groups.into_iter().enumerate() {
+            for mut item in group {
+                item.group = n + 1;
+                out.push(item)
+            }
+        }
+        Ok(out)
+    })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn samples_only_reject_mismatches() {
+        let d = tempfile::Builder::new()
+            .prefix("runner-fixture-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let mut data = vec![0u8; SAMPLE_THRESHOLD as usize];
+        // Eight unique candidates, followed by a pair and a sample collision.
+        for n in 1..=8u8 {
+            data[0] = n;
+            fs::write(d.path().join(format!("{n}.mp4")), &data).unwrap();
+        }
+        let g = Progress::default();
+        let first = run(Mode::Duplicates, d.path(), 0, &g).unwrap();
+        assert!(first.is_empty());
+        let bytes = g.bytes_read.load(Relaxed);
+        eprintln!(
+            "8 distinct files: {bytes} bytes read vs {} full",
+            8 * SAMPLE_THRESHOLD
+        );
+        assert_eq!(bytes, 8 * 3 * BLOCK as u64);
+        fs::write(d.path().join("copy.mp4"), &data).unwrap();
+        data[BLOCK + 10] = 42;
+        fs::write(d.path().join("sample_collision.mp4"), &data).unwrap();
+        let g = Progress::default();
+        let results = run(Mode::Duplicates, d.path(), 0, &g).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].path.ends_with("8.mp4"));
+        assert!(results[1].path.ends_with("copy.mp4"));
+        assert_eq!(
+            g.bytes_read.load(Relaxed),
+            10 * 3 * BLOCK as u64 + 3 * SAMPLE_THRESHOLD
+        );
+        let g = Progress::default();
+        assert!(run(Mode::Duplicates, d.path(), 2, &g).unwrap().is_empty());
+        assert_eq!(g.bytes_read.load(Relaxed), 0);
+    }
+    #[test]
+    fn skip_managed_trees_and_stale_candidates() {
+        let d = tempfile::Builder::new()
+            .prefix("runner-fixture-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let path = d.path().join("original.mp4");
+        for name in [
+            ".gitignore",
+            "cargo.exe",
+            "model.bin",
+            "project.prproj",
+            "data.db",
+            "VM.vbox",
+            "settings.json",
+            "lib.dll",
+            "python.py",
+            "x.rs",
+        ] {
+            fs::write(d.path().join(name), b"abc").unwrap();
+        }
+        let repo = d.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("tracked.mp4"), b"abc").unwrap();
+        let project = d.path().join("project");
+        fs::create_dir_all(project.join("assets")).unwrap();
+        fs::write(project.join("package.json"), b"{}").unwrap();
+        fs::write(project.join("assets/photo.jpg"), b"abc").unwrap();
+        fs::write(&path, b"abc").unwrap();
+        for name in [
+            ".cargo",
+            ".rustup",
+            ".codex",
+            "node_modules",
+            ".venv",
+            "Premiere Pro Audio Previews",
+            "Adobe",
+            "VirtualBox VMs",
+            "GNS3",
+            "Drivers",
+            "flutter",
+            "laragon",
+            ".vscode",
+            ".gradle",
+            ".antigravity",
+            "Image-Line",
+            "systemfile",
+        ] {
+            let dir = d.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("copy.mp4"), b"abc").unwrap();
+        }
+        let g = Progress::default();
+        assert!(run(Mode::Duplicates, d.path(), 0, &g).unwrap().is_empty());
+        assert_eq!(g.bytes_read.load(Relaxed), 0);
+        assert_eq!(g.total.load(Relaxed), 0);
+        fs::write(d.path().join("allowed.jpg"), b"abc").unwrap();
+        assert_eq!(
+            run(Mode::Duplicates, d.path(), 0, &Progress::default())
+                .unwrap()
+                .len(),
+            2
+        );
+        let item = snapshot(path.clone(), &fs::metadata(&path).unwrap(), false);
+        fs::write(&path, b"changed").unwrap();
+        assert!(open_candidate(&item).is_none());
+    }
+    #[test]
+    fn hard_links_are_not_extra_copies() {
+        // The checkout may be on exFAT. Use the user's system temp volume.
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("file");
+        fs::write(&path, b"abc").unwrap();
+        let item = snapshot(path.clone(), &fs::metadata(&path).unwrap(), false);
+        assert!(open_candidate(&item).is_some());
+        if let Err(err) = fs::hard_link(&path, d.path().join("link")) {
+            if matches!(err.raw_os_error(), Some(1 | 50)) {
+                return;
+            }
+            panic!("{err}");
+        }
+        assert!(open_candidate(&item).is_none());
+    }
+    #[test]
     fn fixture_scan() {
-        let d = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let d = tempfile::Builder::new()
+            .prefix("runner-fixture-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
         let p = d.path();
         for (name, data) in [
             ("a.mp4", "abc"),

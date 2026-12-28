@@ -8,6 +8,7 @@ pub enum Mode {
     Screenshots,
     Large,
     Duplicates,
+    Recover,
     Apps,
 }
 use Mode::*;
@@ -21,6 +22,7 @@ impl Mode {
             Screenshots => "Screenshots",
             Large => "Large files",
             Duplicates => "Duplicates",
+            Recover => "Recover",
             Apps => "App optimizer",
         }
     }
@@ -28,7 +30,7 @@ impl Mode {
         matches!(self, Temp | Windows)
     }
     pub fn personal(self) -> bool {
-        !self.temp() && !matches!(self, Bin | Apps)
+        !self.temp() && !matches!(self, Bin | Recover | Apps)
     }
 }
 pub fn protected(p: &Path) -> bool {
@@ -51,6 +53,130 @@ pub fn protected(p: &Path) -> bool {
                 | "appdata"
         )
     })
+}
+// Tool-managed trees contain intentionally identical files at different paths.
+pub fn managed_dir(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let n = name
+            .to_string_lossy()
+            .trim_end_matches([' ', '.'])
+            .to_ascii_lowercase();
+        n.starts_with('.')
+            || matches!(
+                n.as_str(),
+                "node_modules"
+                    | "venv"
+                    | "site-packages"
+                    | "__pycache__"
+                    | "vendor"
+                    | "target"
+                    | "build"
+                    | "flutter"
+                    | "android sdk"
+                    | "laragon"
+                    | "drivers"
+                    | "systemfile"
+                    | "gns3"
+                    | "virtualbox vms"
+                    | "smartpls_workspace"
+                    | "adobe"
+                    | "premiere pro audio previews"
+                    | "adobe premiere pro auto-save"
+                    | "image-line"
+                    | "rockstar games"
+                    | "saved games"
+                    | "steam"
+                    | "steamapps"
+                    | "my games"
+                    | "extensions"
+                    | "mysql"
+                    | "postgresql"
+                    | "anaconda3"
+                    | "miniconda3"
+                    | "gradle"
+                    | "sdk"
+                    | "plugins"
+            )
+    })
+}
+pub fn project_marker(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_string_lossy().to_ascii_lowercase().as_str(),
+        ".git"
+            | ".hg"
+            | ".svn"
+            | "cargo.toml"
+            | "package.json"
+            | "pyproject.toml"
+            | "pubspec.yaml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "pom.xml"
+            | "composer.json"
+            | "go.mod"
+            | "cmakelists.txt"
+    )
+}
+pub fn duplicate_type(p: &Path) -> bool {
+    !p.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+        && matches!(
+            ext(p).as_str(),
+            "jpg"
+                | "jpeg"
+                | "png"
+                | "heic"
+                | "heif"
+                | "avif"
+                | "gif"
+                | "bmp"
+                | "webp"
+                | "tiff"
+                | "tif"
+                | "dng"
+                | "cr2"
+                | "nef"
+                | "arw"
+                | "mp4"
+                | "webm"
+                | "mkv"
+                | "mov"
+                | "avi"
+                | "m4v"
+                | "wmv"
+                | "flv"
+                | "mpg"
+                | "mpeg"
+                | "3gp"
+                | "mts"
+                | "mp3"
+                | "flac"
+                | "wav"
+                | "aac"
+                | "ogg"
+                | "opus"
+                | "m4a"
+                | "wma"
+                | "pdf"
+                | "doc"
+                | "docx"
+                | "ppt"
+                | "pptx"
+                | "xls"
+                | "xlsx"
+                | "odt"
+                | "ods"
+                | "epub"
+                | "rtf"
+                | "txt"
+                | "zip"
+                | "rar"
+                | "7z"
+                | "tar"
+                | "gz"
+                | "xz"
+                | "bz2"
+        )
 }
 pub fn ext(p: &Path) -> String {
     p.extension()
@@ -102,7 +228,7 @@ pub fn matches_file(m: Mode, p: &Path, size: u64, age: u64, value: u64) -> bool 
                     }))
         }
         Large => size >= value * 1048576,
-        Duplicates => size > 0,
+        Duplicates => size > 0 && size >= value.saturating_mul(1048576) && duplicate_type(p),
         _ => false,
     }
 }

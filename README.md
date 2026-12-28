@@ -35,7 +35,7 @@ Choose a drive, choose a scan, then select **Start scan**. Review names, paths a
 | Recycle Bin | Individual files on the selected drive, excluding folders | Unchecked by default, permanent deletion after confirmation |
 | Videos and screenshots | Media filtered by days since last modification, largest first | Open to preview, then select files to recycle |
 | Large files | Files at or above the chosen size in MiB | Select files to recycle |
-| Duplicates | Files with matching sizes and BLAKE3 hashes | Select copies to recycle, leaving one unchecked per group |
+| Duplicates | Common photos, videos, audio, documents and archives with matching sizes and BLAKE3 hashes | Select copies to recycle, leaving one unchecked per group |
 
 **Temp cleanup is permanent.** Both temp scans include only `.tmp`, `.temp`, `.etl` and `.dmp` files at least 24 hours old. **Delete permanently** acts immediately on checked temp files. Review diagnostic logs and dumps before removing them.
 
@@ -44,9 +44,23 @@ Personal files start unchecked. Runner skips failed recycling operations, includ
 ### Scan and cleanup safeguards
 
 - Personal scans skip Windows, Windows.old, Program Files, Program Files (x86), WindowsApps, ProgramData, AppData, Recovery, System Volume Information and the Recycle Bin. Scans skip folder links and shortcuts.
-- Screenshot detection uses English screenshot filenames or a folder named `Screenshots`. Duplicate detection hashes only nonempty files with matching sizes. Hard links may appear as duplicates.
+- Screenshot detection uses English screenshot filenames or a folder named `Screenshots`. Duplicate detection checks only nonempty files with matching sizes. It skips hard-linked files, dotfiles and dot folders, executables, source code, app settings and unsupported file types. Managed directories such as Flutter, Laragon, Drivers, Adobe, GNS3, VirtualBox VMs, Steam and node_modules are excluded. Project markers such as .git, Cargo.toml and package.json exclude the directory and its descendants. These are duplicate-scan rules. Always check the paths before recycling.
+- For files of at least 1 MiB, Runner samples 8 KiB at the beginning, middle and end to rule out mismatches. It verifies every reported match with full BLAKE3 hashes. Hashing uses two workers. The counter shows bytes read by Runner, which can differ from physical disk traffic.
+- Set the duplicate minimum to 0 MiB for all eligible sizes, or increase it to skip small files. Check the paths before recycling. Different projects can require identical files in separate locations.
 - Runner rechecks file metadata and exclusive access before cleaning regular files. It reports skipped items and continues. Avoid moving or editing files during cleanup.
 - Cancelling cleanup stops further work. It cannot undo completed operations.
+
+## Recover
+
+Open **Recover** to preview the Windows Recycle Bin for the current user across all drives. Choose **Restore all** and confirm to restore the listed files and folders to their original locations. This includes items deleted by other applications. Use **Refresh** to include more recent deletions.
+
+Runner tries the newest entry first for each destination, recreates missing parent folders, and skips existing paths, linked parents and inaccessible destinations. Existing folders are not merged. The report lists skipped entries. Cancellation stops subsequent restores and leaves completed ones in place. The initial Windows bin listing can take time and cancellation takes effect after Windows returns. Permanent deletions cannot be recovered here.
+
+### Clean recovered files
+
+Choose **Recover → Clean recovered files** to compare individual recycled files with existing files at their exact original paths across all drives. This also covers copies recovered outside Runner. The preview starts unchecked. Review paths and sizes, select matches, then confirm **Delete bin copies**. Only the selected Recycle Bin entries are permanently deleted.
+
+Runner compares bytes and records a BLAKE3 fingerprint. Immediately before purging it checks the bin identity, compares both files again and checks the fingerprint against the preview. Missing, inaccessible, changed or linked files, folders, and files with extra or unverifiable data streams are skipped. Files recovered to a different folder are not a match. Refresh to return to the full bin.
 
 ## App optimizer
 
@@ -82,7 +96,7 @@ Tests use disposable files and read-only process inspection. They do not empty t
 | Source | Responsibility |
 | --- | --- |
 | [scan.rs](src/scan.rs) and [rules.rs](src/rules.rs) | Drive discovery, file filters and duplicate hashing |
-| [clean.rs](src/clean.rs) | File revalidation, recycling and permanent cleanup |
+| [recover.rs](src/recover.rs) | Recycle Bin preview and restoration |\n| [clean.rs](src/clean.rs) | File revalidation, recycling and permanent cleanup |
 | [apps.rs](src/apps.rs) and [guide.rs](src/guide.rs) | Process inspection, closing restrictions and hover guidance |
 | [ui.rs](src/ui.rs) | Desktop interface, selection and background jobs |
 | [cli.rs](src/cli.rs) | Read-only command line |
